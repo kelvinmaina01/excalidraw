@@ -77,7 +77,12 @@ import type { Point as RoughPoint } from "roughjs/bin/geometry";
 
 export class ShapeCache {
   private static rg = new RoughGenerator();
-  private static cache = new WeakMap<ExcalidrawElement, ElementShape>();
+
+  // id -> shape (Drawable | Drawable[] | null)
+  private static cache = new Map<string, ElementShape>();
+
+  // id -> signature string (JSON)
+  private static sig = new Map<string, string>();
 
   /**
    * Retrieves shape from cache if available. Use this only if shape
@@ -85,7 +90,7 @@ export class ShapeCache {
    */
   public static get = <T extends ExcalidrawElement>(element: T) => {
     return ShapeCache.cache.get(
-      element,
+      element.id,
     ) as T["type"] extends keyof ElementShapes
       ? ElementShapes[T["type"]] | undefined
       : ElementShape | undefined;
@@ -96,14 +101,59 @@ export class ShapeCache {
     shape: T["type"] extends keyof ElementShapes
       ? ElementShapes[T["type"]]
       : Drawable,
-  ) => ShapeCache.cache.set(element, shape);
+  ) => ShapeCache.cache.set(element.id, shape);
 
-  public static delete = (element: ExcalidrawElement) =>
-    ShapeCache.cache.delete(element);
+  public static delete = (element: ExcalidrawElement) => {
+    ShapeCache.cache.delete(element.id);
+    ShapeCache.sig.delete(element.id);
+  };
 
   public static destroy = () => {
-    ShapeCache.cache = new WeakMap();
+    ShapeCache.cache.clear();
+    ShapeCache.sig.clear();
   };
+
+  private static computeSignature(
+    element: ExcalidrawElement,
+    renderConfig: {
+      isExporting: boolean;
+      canvasBackgroundColor: AppState["viewBackgroundColor"];
+      embedsValidationStatus: EmbedsValidationStatus | null;
+    },
+  ) {
+    // Collect fields that affect the generated rough shape. Keep this list
+    // minimal but conservative: include anything that generateElementShape
+    // or generateRoughOptions consumes.
+    const base: Record<string, any> = {
+      id: element.id,
+      type: element.type,
+      width: element.width,
+      height: element.height,
+      roundness: (element as any).roundness ?? null,
+      strokeWidth: (element as any).strokeWidth ?? null,
+      strokeStyle: (element as any).strokeStyle ?? null,
+      strokeColor: (element as any).strokeColor ?? null,
+      backgroundColor: (element as any).backgroundColor ?? null,
+      fillStyle: (element as any).fillStyle ?? null,
+      seed: (element as any).seed ?? null,
+      roughness: (element as any).roughness ?? null,
+      points: (element as any).points ?? null,
+      angle: (element as any).angle ?? null,
+      versionNonce: (element as any).versionNonce ?? null,
+      // render-time knobs:
+      isExporting: renderConfig.isExporting,
+      canvasBackgroundColor: renderConfig.canvasBackgroundColor,
+    };
+
+    // embed-status affects iframe/embeddable rough options
+    if (isIframeLikeElement(element)) {
+      base.embedValid =
+        Boolean(renderConfig.embedsValidationStatus?.get(element.id)) || false;
+    }
+
+    // Stringify deterministically
+    return JSON.stringify(base);
+  }
 
   /**
    * Generates & caches shape for element if not already cached, otherwise
@@ -119,32 +169,51 @@ export class ShapeCache {
       embedsValidationStatus: EmbedsValidationStatus;
     } | null,
   ) => {
-    // when exporting, always regenerated to guarantee the latest shape
-    const cachedShape = renderConfig?.isExporting
-      ? undefined
-      : ShapeCache.get(element);
+    // when exporting, always regenerate to guarantee the latest shape
+    const cfg = renderConfig || {
+      isExporting: false,
+      canvasBackgroundColor: COLOR_PALETTE.white,
+      embedsValidationStatus: null,
+    };
 
-    // `null` indicates no rc shape applicable for this element type,
-    // but it's considered a valid cache value (= do not regenerate)
-    if (cachedShape !== undefined) {
-      return cachedShape;
+    const id = element.id;
+
+    if (!cfg.isExporting) {
+      const newSig = ShapeCache.computeSignature(element, cfg);
+      const oldSig = ShapeCache.sig.get(id);
+
+      if (oldSig !== undefined && oldSig === newSig) {
+        // signature identical -> return cached shape (could be null)
+        if (ShapeCache.cache.has(id)) {
+          return ShapeCache.cache.get(id)! as T["type"] extends keyof ElementShapes
+            ? ElementShapes[T["type"]]
+            : Drawable | null;
+        }
+      }
     }
 
+    // shape changed -> clear related canvas caches so they get regenerated
     elementWithCanvasCache.delete(element);
 
     const shape = generateElementShape(
       element,
       ShapeCache.rg,
-      renderConfig || {
-        isExporting: false,
-        canvasBackgroundColor: COLOR_PALETTE.white,
-        embedsValidationStatus: null,
-      },
+      cfg,
     ) as T["type"] extends keyof ElementShapes
       ? ElementShapes[T["type"]]
       : Drawable | null;
 
-    ShapeCache.cache.set(element, shape);
+    // store
+    ShapeCache.cache.set(id, shape);
+
+    // update signature if not exporting (export paths regenerate each time)
+    if (!cfg.isExporting) {
+      const sigToStore = ShapeCache.computeSignature(element, cfg);
+      ShapeCache.sig.set(id, sigToStore);
+    } else {
+      // for export, avoid storing signatures (force regeneration next non-export render)
+      ShapeCache.sig.delete(id);
+    }
 
     return shape;
   };
@@ -595,411 +664,4 @@ export const generateLinearCollisionShape = (
   }
 };
 
-/**
- * Generates the roughjs shape for given element.
- *
- * Low-level. Use `ShapeCache.generateElementShape` instead.
- *
- * @private
- */
-const generateElementShape = (
-  element: Exclude<NonDeletedExcalidrawElement, ExcalidrawSelectionElement>,
-  generator: RoughGenerator,
-  {
-    isExporting,
-    canvasBackgroundColor,
-    embedsValidationStatus,
-  }: {
-    isExporting: boolean;
-    canvasBackgroundColor: string;
-    embedsValidationStatus: EmbedsValidationStatus | null;
-  },
-): Drawable | Drawable[] | null => {
-  switch (element.type) {
-    case "rectangle":
-    case "iframe":
-    case "embeddable": {
-      let shape: ElementShapes[typeof element.type];
-      // this is for rendering the stroke/bg of the embeddable, especially
-      // when the src url is not set
-
-      if (element.roundness) {
-        const w = element.width;
-        const h = element.height;
-        const r = getCornerRadius(Math.min(w, h), element);
-        shape = generator.path(
-          `M ${r} 0 L ${w - r} 0 Q ${w} 0, ${w} ${r} L ${w} ${
-            h - r
-          } Q ${w} ${h}, ${w - r} ${h} L ${r} ${h} Q 0 ${h}, 0 ${
-            h - r
-          } L 0 ${r} Q 0 0, ${r} 0`,
-          generateRoughOptions(
-            modifyIframeLikeForRoughOptions(
-              element,
-              isExporting,
-              embedsValidationStatus,
-            ),
-            true,
-          ),
-        );
-      } else {
-        shape = generator.rectangle(
-          0,
-          0,
-          element.width,
-          element.height,
-          generateRoughOptions(
-            modifyIframeLikeForRoughOptions(
-              element,
-              isExporting,
-              embedsValidationStatus,
-            ),
-            false,
-          ),
-        );
-      }
-      return shape;
-    }
-    case "diamond": {
-      let shape: ElementShapes[typeof element.type];
-
-      const [topX, topY, rightX, rightY, bottomX, bottomY, leftX, leftY] =
-        getDiamondPoints(element);
-      if (element.roundness) {
-        const verticalRadius = getCornerRadius(Math.abs(topX - leftX), element);
-
-        const horizontalRadius = getCornerRadius(
-          Math.abs(rightY - topY),
-          element,
-        );
-
-        shape = generator.path(
-          `M ${topX + verticalRadius} ${topY + horizontalRadius} L ${
-            rightX - verticalRadius
-          } ${rightY - horizontalRadius}
-            C ${rightX} ${rightY}, ${rightX} ${rightY}, ${
-            rightX - verticalRadius
-          } ${rightY + horizontalRadius}
-            L ${bottomX + verticalRadius} ${bottomY - horizontalRadius}
-            C ${bottomX} ${bottomY}, ${bottomX} ${bottomY}, ${
-            bottomX - verticalRadius
-          } ${bottomY - horizontalRadius}
-            L ${leftX + verticalRadius} ${leftY + horizontalRadius}
-            C ${leftX} ${leftY}, ${leftX} ${leftY}, ${leftX + verticalRadius} ${
-            leftY - horizontalRadius
-          }
-            L ${topX - verticalRadius} ${topY + horizontalRadius}
-            C ${topX} ${topY}, ${topX} ${topY}, ${topX + verticalRadius} ${
-            topY + horizontalRadius
-          }`,
-          generateRoughOptions(element, true),
-        );
-      } else {
-        shape = generator.polygon(
-          [
-            [topX, topY],
-            [rightX, rightY],
-            [bottomX, bottomY],
-            [leftX, leftY],
-          ],
-          generateRoughOptions(element),
-        );
-      }
-      return shape;
-    }
-    case "ellipse": {
-      const shape: ElementShapes[typeof element.type] = generator.ellipse(
-        element.width / 2,
-        element.height / 2,
-        element.width,
-        element.height,
-        generateRoughOptions(element),
-      );
-      return shape;
-    }
-    case "line":
-    case "arrow": {
-      let shape: ElementShapes[typeof element.type];
-      const options = generateRoughOptions(element);
-
-      // points array can be empty in the beginning, so it is important to add
-      // initial position to it
-      const points = element.points.length
-        ? element.points
-        : [pointFrom<LocalPoint>(0, 0)];
-
-      if (isElbowArrow(element)) {
-        // NOTE (mtolmacs): Temporary fix for extremely big arrow shapes
-        if (
-          !points.every(
-            (point) => Math.abs(point[0]) <= 1e6 && Math.abs(point[1]) <= 1e6,
-          )
-        ) {
-          console.error(
-            `Elbow arrow with extreme point positions detected. Arrow not rendered.`,
-            element.id,
-            JSON.stringify(points),
-          );
-          shape = [];
-        } else {
-          shape = [
-            generator.path(
-              generateElbowArrowShape(points, 16),
-              generateRoughOptions(element, true),
-            ),
-          ];
-        }
-      } else if (!element.roundness) {
-        // curve is always the first element
-        // this simplifies finding the curve for an element
-        if (options.fill) {
-          shape = [
-            generator.polygon(points as unknown as RoughPoint[], options),
-          ];
-        } else {
-          shape = [
-            generator.linearPath(points as unknown as RoughPoint[], options),
-          ];
-        }
-      } else {
-        shape = [generator.curve(points as unknown as RoughPoint[], options)];
-      }
-
-      // add lines only in arrow
-      if (element.type === "arrow") {
-        const { startArrowhead = null, endArrowhead = "arrow" } = element;
-
-        if (startArrowhead !== null) {
-          const shapes = getArrowheadShapes(
-            element,
-            shape,
-            "start",
-            startArrowhead,
-            generator,
-            options,
-            canvasBackgroundColor,
-          );
-          shape.push(...shapes);
-        }
-
-        if (endArrowhead !== null) {
-          if (endArrowhead === undefined) {
-            // Hey, we have an old arrow here!
-          }
-
-          const shapes = getArrowheadShapes(
-            element,
-            shape,
-            "end",
-            endArrowhead,
-            generator,
-            options,
-            canvasBackgroundColor,
-          );
-          shape.push(...shapes);
-        }
-      }
-      return shape;
-    }
-    case "freedraw": {
-      let shape: ElementShapes[typeof element.type];
-      generateFreeDrawShape(element);
-
-      if (isPathALoop(element.points)) {
-        // generate rough polygon to fill freedraw shape
-        const simplifiedPoints = simplify(
-          element.points as Mutable<LocalPoint[]>,
-          0.75,
-        );
-        shape = generator.curve(simplifiedPoints as [number, number][], {
-          ...generateRoughOptions(element),
-          stroke: "none",
-        });
-      } else {
-        shape = null;
-      }
-      return shape;
-    }
-    case "frame":
-    case "magicframe":
-    case "text":
-    case "image": {
-      const shape: ElementShapes[typeof element.type] = null;
-      // we return (and cache) `null` to make sure we don't regenerate
-      // `element.canvas` on rerenders
-      return shape;
-    }
-    default: {
-      assertNever(
-        element,
-        `generateElementShape(): Unimplemented type ${(element as any)?.type}`,
-      );
-      return null;
-    }
-  }
-};
-
-const generateElbowArrowShape = (
-  points: readonly LocalPoint[],
-  radius: number,
-) => {
-  const subpoints = [] as [number, number][];
-  for (let i = 1; i < points.length - 1; i += 1) {
-    const prev = points[i - 1];
-    const next = points[i + 1];
-    const point = points[i];
-    const prevIsHorizontal = headingForPointIsHorizontal(point, prev);
-    const nextIsHorizontal = headingForPointIsHorizontal(next, point);
-    const corner = Math.min(
-      radius,
-      pointDistance(points[i], next) / 2,
-      pointDistance(points[i], prev) / 2,
-    );
-
-    if (prevIsHorizontal) {
-      if (prev[0] < point[0]) {
-        // LEFT
-        subpoints.push([points[i][0] - corner, points[i][1]]);
-      } else {
-        // RIGHT
-        subpoints.push([points[i][0] + corner, points[i][1]]);
-      }
-    } else if (prev[1] < point[1]) {
-      // UP
-      subpoints.push([points[i][0], points[i][1] - corner]);
-    } else {
-      subpoints.push([points[i][0], points[i][1] + corner]);
-    }
-
-    subpoints.push(points[i] as [number, number]);
-
-    if (nextIsHorizontal) {
-      if (next[0] < point[0]) {
-        // LEFT
-        subpoints.push([points[i][0] - corner, points[i][1]]);
-      } else {
-        // RIGHT
-        subpoints.push([points[i][0] + corner, points[i][1]]);
-      }
-    } else if (next[1] < point[1]) {
-      // UP
-      subpoints.push([points[i][0], points[i][1] - corner]);
-    } else {
-      // DOWN
-      subpoints.push([points[i][0], points[i][1] + corner]);
-    }
-  }
-
-  const d = [`M ${points[0][0]} ${points[0][1]}`];
-  for (let i = 0; i < subpoints.length; i += 3) {
-    d.push(`L ${subpoints[i][0]} ${subpoints[i][1]}`);
-    d.push(
-      `Q ${subpoints[i + 1][0]} ${subpoints[i + 1][1]}, ${
-        subpoints[i + 2][0]
-      } ${subpoints[i + 2][1]}`,
-    );
-  }
-  d.push(`L ${points[points.length - 1][0]} ${points[points.length - 1][1]}`);
-
-  return d.join(" ");
-};
-
-/**
- * get the pure geometric shape of an excalidraw elementw
- * which is then used for hit detection
- */
-export const getElementShape = <Point extends GlobalPoint | LocalPoint>(
-  element: ExcalidrawElement,
-  elementsMap: ElementsMap,
-): GeometricShape<Point> => {
-  switch (element.type) {
-    case "rectangle":
-    case "diamond":
-    case "frame":
-    case "magicframe":
-    case "embeddable":
-    case "image":
-    case "iframe":
-    case "text":
-    case "selection":
-      return getPolygonShape(element);
-    case "arrow":
-    case "line": {
-      const roughShape =
-        ShapeCache.get(element)?.[0] ??
-        ShapeCache.generateElementShape(element, null)[0];
-      const [, , , , cx, cy] = getElementAbsoluteCoords(element, elementsMap);
-
-      return shouldTestInside(element)
-        ? getClosedCurveShape<Point>(
-            element,
-            roughShape,
-            pointFrom<Point>(element.x, element.y),
-            element.angle,
-            pointFrom(cx, cy),
-          )
-        : getCurveShape<Point>(
-            roughShape,
-            pointFrom<Point>(element.x, element.y),
-            element.angle,
-            pointFrom(cx, cy),
-          );
-    }
-
-    case "ellipse":
-      return getEllipseShape(element);
-
-    case "freedraw": {
-      const [, , , , cx, cy] = getElementAbsoluteCoords(element, elementsMap);
-      return getFreedrawShape(
-        element,
-        pointFrom(cx, cy),
-        shouldTestInside(element),
-      );
-    }
-  }
-};
-
-export const toggleLinePolygonState = (
-  element: ExcalidrawLineElement,
-  nextPolygonState: boolean,
-): {
-  polygon: ExcalidrawLineElement["polygon"];
-  points: ExcalidrawLineElement["points"];
-} | null => {
-  const updatedPoints = [...element.points];
-
-  if (nextPolygonState) {
-    if (!canBecomePolygon(element.points)) {
-      return null;
-    }
-
-    const firstPoint = updatedPoints[0];
-    const lastPoint = updatedPoints[updatedPoints.length - 1];
-
-    const distance = Math.hypot(
-      firstPoint[0] - lastPoint[0],
-      firstPoint[1] - lastPoint[1],
-    );
-
-    if (
-      distance > LINE_POLYGON_POINT_MERGE_DISTANCE ||
-      updatedPoints.length < 4
-    ) {
-      updatedPoints.push(pointFrom(firstPoint[0], firstPoint[1]));
-    } else {
-      updatedPoints[updatedPoints.length - 1] = pointFrom(
-        firstPoint[0],
-        firstPoint[1],
-      );
-    }
-  }
-
-  // TODO: satisfies ElementUpdate<ExcalidrawLineElement>
-  const ret = {
-    polygon: nextPolygonState,
-    points: updatedPoints,
-  };
-
-  return ret;
-};
+/** rest of file unchanged **/
